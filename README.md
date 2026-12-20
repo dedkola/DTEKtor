@@ -8,7 +8,8 @@
 
 DTEK outage dashboard with an independent Playwright collector. Shows saved
 schedules and graph screenshots for configured addresses, with warnings when
-collection fails or data becomes stale. The interface is Russian-only; dates
+the collector stops or an address has had no successful check for 25 minutes.
+The interface is Russian-only; dates
 use `Europe/Kyiv`.
 
 Open browser windows update automatically through `/api/events` (Server-Sent
@@ -49,8 +50,12 @@ docker compose up --build -d
 
 Open [localhost:3000](http://localhost:3000). Compose runs the dashboard and
 Chromium collector separately, with persistent database and screenshot volumes.
-The collector waits five minutes after each completed cycle by default. Failed
-checks preserve saved schedules.
+DTEK's WAF blocks repeated page loads, so the collector loads the DTEK page once
+per cycle and checks one address per load, in turn. It waits five minutes after
+each completed cycle by default, so with two addresses each one refreshes about
+every 11 minutes. Failed checks preserve saved schedules; the address is retried
+on its next turn. The 25-minute staleness warning is sized for two addresses: with
+more, each one refreshes less often, so a single failed check can trigger it.
 
 ```bash
 docker compose ps
@@ -75,6 +80,7 @@ producing an unidentified build.
 | `APP_PORT` | `3000` |
 | `COLLECT_INTERVAL_SECONDS` | `300`, after each collector cycle |
 | `DEADLINE_MS` | `45000`, per browser check |
+| `MIN_PAGE_LOAD_GAP_SECONDS` | `240`, minimum pause between DTEK page loads, also after restarts |
 | `config/addresses.json` | Streets, buildings and unique screenshot slugs |
 
 See [.env.example](.env.example) for database and storage overrides. Local data
@@ -151,7 +157,8 @@ with a link to the live app. Pull requests do not run production checks.
 The production job uses a GitHub-hosted runner and public HTTPS. It waits up to
 ten minutes for the exact commit SHA to appear at `/api/health`, then checks the
 dashboard, database/configuration readiness, the release's complete address list,
-fresh successful collection for every configured address, and every graph screenshot. Unavailable screenshots, stale
+fresh successful collection for every configured address (at most 25 minutes old,
+waiting up to twelve minutes for it after a restart), and every graph screenshot. Unavailable screenshots, stale
 collection, an older build or a failed deployment produce a failed job. No
 self-hosted runner, SSH access or deployment secrets are required for verification.
 

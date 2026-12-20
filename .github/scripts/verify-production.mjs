@@ -4,6 +4,11 @@ import { appendFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { readAddresses } from '../../config/addresses.mjs';
 
+// Same threshold as lib/state.ts: one address is checked per collector cycle.
+const STALE_AFTER_MS = 25 * 60000;
+// After a collector restart: one page load gap, then one cycle per address.
+const COLLECTION_WAIT_MS = 720000;
+
 export function validateReadiness(health, expectedSha) {
   assert.equal(health.ready, true, 'database/configuration is not ready');
   assert.equal(health.buildSha, expectedSha, 'running build does not match expected commit');
@@ -19,7 +24,7 @@ export function validateCollection(health, now = Date.now(), expectedSlugs) {
     slugs.add(address.slug);
     assert.equal(address.collectionProblem, false, `collection problem: ${address.slug}`);
     const checked = Date.parse(address.checkedAt);
-    assert.ok(Number.isFinite(checked) && now - checked <= 15 * 60000 && checked - now <= 60000, `invalid or stale collection timestamp: ${address.slug}`);
+    assert.ok(Number.isFinite(checked) && now - checked <= STALE_AFTER_MS && checked - now <= 60000, `invalid or stale collection timestamp: ${address.slug}`);
   }
   if (expectedSlugs) assert.deepEqual([...slugs].sort(), [...expectedSlugs].sort(), 'production address configuration does not match this release');
 }
@@ -89,7 +94,7 @@ async function main() {
       validateCollection(health, Date.now(), expectedSlugs);
       await verifyScreenshots(health, base);
       return health;
-    }, 360000);
+    }, COLLECTION_WAIT_MS);
     await report(`Collection: passed for all ${health.collection.addresses.length} configured addresses.`);
     await report(`Screenshots: valid PNGs served for all ${health.collection.addresses.length} configured addresses.`);
   } catch (error) {
