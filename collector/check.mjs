@@ -8,8 +8,18 @@ process.stdout.on('error', error => {
 })
 
 const URL = 'https://www.dtek-kem.com.ua/ua/shutdowns'
-const STREET = process.env.STREET || 'Березняківська'
-const HOUSE = process.env.HOUSE || '12'
+// DTEK's WAF throttles repeated page loads from one IP, so all addresses are
+// checked in a single page load: the first one after loading, the rest by
+// re-selecting the address in the same page. The worker passes them as
+// ADDRESSES; STREET/HOUSE/SHOT remain for checking one address by hand.
+const ADDRESSES = process.env.ADDRESSES
+  ? JSON.parse(process.env.ADDRESSES)
+  : [{ street: process.env.STREET || 'Березняківська', building: process.env.HOUSE || '12', shot: process.env.SHOT ?? './data/shots/shot.png' }]
+if (!Array.isArray(ADDRESSES) || !ADDRESSES.length ||
+  ADDRESSES.some(a => typeof a?.street !== 'string' || typeof a?.building !== 'string' || typeof a?.shot !== 'string')) {
+  throw new Error('ADDRESSES must be a nonempty JSON array of {street, building, shot}')
+}
+// Budget per address; the first address also pays for the page load.
 const DEADLINE_MS = Number(process.env.DEADLINE_MS || 45000)
 const log = (...a) => console.error(...a)
 
@@ -130,86 +140,25 @@ const pickFirst = async (page) => {
   }
 }
 
-const started = Date.now()
-const left = () => DEADLINE_MS - (Date.now() - started)
-const checkpoint = () => {
-  if (left() < 2500) throw new Error('deadline')
-}
+const STREET_PLACEHOLDER = /Почніть вводити/i
+const HOUSE_PLACEHOLDER = /Номер будинку|Почніть вводити номер/i
+// Graphs rendered for an earlier address carry this marker, so a later
+// address can never wait for, capture or extract one of them.
+const STALE = 'data-dtektor-stale'
+const FRESH_TABLE = `table:not([${STALE}])`
 
-const browser = await chromium.launch({ headless: true })
-const watchdog = setTimeout(() => browser.close().catch(() => {}), DEADLINE_MS)
-let out = { ok: false, address: `${STREET} ${HOUSE}`, error: 'unknown' }
-try {
-  const ctx = await browser.newContext({
-    locale: 'uk-UA',
-    timezoneId: 'Europe/Kyiv',
-    userAgent:
-      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36',
-    viewport: { width: 1366, height: 1000 },
-  })
-  const page = await ctx.newPage()
-  page.setDefaultTimeout(8000)
-  page.on('dialog', dialog => dialog.dismiss().catch(() => {}))
-  page.on('popup', popup => popup.close().catch(() => {}))
-  await page.addLocatorHandler(page.locator(POPUP_CLOSE).first(), () =>
-    dismissPopups(page).catch(error => log('popup dismissal failed:', String(error).slice(0, 160))),
-  )
+// Functions run in the page cannot see this module's constants: pass the
+// house placeholder pattern to them as plain data.
+const housePattern = { source: HOUSE_PLACEHOLDER.source, flags: HOUSE_PLACEHOLDER.flags }
 
-  await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 20000 })
-  await page.waitForTimeout(400)
-  await dismissPopups(page)
-
-  // The DTEK page sits behind a WAF and sometimes serves a slow/challenge load.
-  // Retry the street field a few times before giving up.
-  const street = page.getByPlaceholder(/Почніть вводити/i).first()
-  let streetReady = false
-  for (let attempt = 0; attempt < 3 && !streetReady; attempt++) {
-    try {
-      await street.waitFor({ state: 'visible', timeout: 15000 })
-      streetReady = true
-    } catch {
-      await page.keyboard.press('Escape').catch(() => {})
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {})
-      await page.waitForTimeout(1500)
-    }
-  }
-  if (!streetReady) throw new Error('street field not found after retries')
-  checkpoint()
-
-  await activate(street)
-  await street.pressSequentially(STREET, { delay: 25 })
-  await pickFirst(page)
-  checkpoint()
-
-  await page
-    .waitForFunction(
-      () => {
-        const h = [...document.querySelectorAll('input')].find((i) => /Номер будинку|Почніть вводити номер/i.test(i.placeholder || ''))
-        return h && !h.disabled
-      },
-      null,
-      { timeout: Math.min(9000, left()) },
-    )
-    .catch(() => log('house enable wait timed out'))
-  checkpoint()
-
-  const house = page.getByPlaceholder(/Номер будинку|Почніть вводити номер/i).first()
-  await activate(house)
-  await house.pressSequentially(HOUSE, { delay: 60 })
-  await pickFirst(page)
-  checkpoint()
-
-  await page.waitForSelector('table', { timeout: Math.min(9000, left()) })
-  await page.waitForTimeout(600)
-
+async function captureGraph(page, shot) {
   // Keep the selected address, outage notice, graph and legend. Crop away the
   // site navigation, breadcrumbs and page title above the address fields.
   try {
-    const grid = page.locator('table').first()
+    const grid = page.locator(FRESH_TABLE).first()
     await dismissPopups(page)
     await page.evaluate(() => window.scrollTo(0, 0))
     await page.waitForTimeout(300)
-    const shot = process.env.SHOT ?? './data/shots/shot.png'
     let image
     for (let attempt = 0; attempt < 3; attempt++) {
       await dismissPopups(page)
@@ -244,26 +193,98 @@ try {
     // Restore the notice so the extraction below can still read its text.
     await setNoticeHidden(page, false).catch(() => {})
   }
+}
 
-  const data = await page.evaluate(() => {
+async function checkAddress(page, address, { deadline, reset }) {
+  const left = () => deadline - Date.now()
+  const checkpoint = () => {
+    if (left() < 2500) throw new Error('deadline')
+  }
+  const street = page.getByPlaceholder(STREET_PLACEHOLDER).first()
+  const house = page.getByPlaceholder(HOUSE_PLACEHOLDER).first()
+
+  await dismissPopups(page)
+  if (reset) {
+    // Clearing the street makes DTEK empty and disable the house field and
+    // drop the previous graph. Mark the old tables anyway, then insist on the
+    // reset, so the previous address's schedule cannot be read as this one's.
+    await page.evaluate((stale) => {
+      document.querySelectorAll('table').forEach((table) => table.setAttribute(stale, ''))
+    }, STALE)
+    await activate(street)
+    await street.press('ControlOrMeta+A')
+    await street.press('Backspace')
+    await page
+      .waitForFunction(
+        ({ source, flags, fresh }) => {
+          const field = [...document.querySelectorAll('input')].find((input) => new RegExp(source, flags).test(input.placeholder || ''))
+          return field && field.disabled && !field.value && !document.querySelector(fresh)
+        },
+        { ...housePattern, fresh: FRESH_TABLE },
+        { timeout: Math.min(5000, left()) },
+      )
+      .catch(() => {
+        throw new Error('DTEK address form did not reset for the next address')
+      })
+    checkpoint()
+  }
+
+  await activate(street)
+  await street.pressSequentially(address.street, { delay: 25 })
+  await pickFirst(page)
+  checkpoint()
+
+  // Picking the street posts DTEK's house lookup (/ua/ajax getHomeNum); the
+  // house field enables only when it answers. A throttled lookup never does.
+  await page
+    .waitForFunction(
+      ({ source, flags }) => {
+        const field = [...document.querySelectorAll('input')].find((input) => new RegExp(source, flags).test(input.placeholder || ''))
+        return field && !field.disabled
+      },
+      housePattern,
+      { timeout: Math.min(9000, left()) },
+    )
+    .catch(() => {
+      throw new Error('house field stayed disabled: DTEK address lookup did not answer')
+    })
+  checkpoint()
+
+  await activate(house)
+  await house.pressSequentially(address.building, { delay: 60 })
+  await pickFirst(page)
+  checkpoint()
+
+  // The first suggestion can differ from the request (e.g. "34/А" for "34").
+  const selectedStreet = await street.inputValue()
+  const selectedHouse = (await house.inputValue()).trim()
+  if (!selectedStreet.toLowerCase().includes(address.street.toLowerCase()) || selectedHouse !== address.building) {
+    throw new Error(`DTEK selected "${selectedStreet} ${selectedHouse}" instead of "${address.street} ${address.building}"`)
+  }
+
+  await page.waitForSelector(FRESH_TABLE, { timeout: Math.min(9000, left()) })
+  await page.waitForTimeout(600)
+  await captureGraph(page, address.shot)
+
+  const data = await page.evaluate((fresh) => {
     const cls = (td) => String(td.className).replace('cell-', '')
     const body = (document.body.innerText || '').replace(/\s+/g, ' ')
     const dates = [...body.matchAll(/(на сьогодні|на завтра)\s*(\d{2}\.\d{2}\.\d{2})/g)].map((x) => ({ which: x[1], date: x[2] }))
-    const tables = [...document.querySelectorAll('table')].map((t) => ({
+    const tables = [...document.querySelectorAll(fresh)].map((t) => ({
       hours: [...t.rows[0].cells].slice(1).map((c) => (c.innerText || '').replace(/\s+/g, '').trim()),
       classes: [...t.rows[1].cells].slice(1).map(cls),
     }))
     const upd = (body.match(/Дата оновлення інформації[^0-9]{0,6}([\d.: ]{6,20})/) || [])[1] || null
     const graphUpd = (body.match(/на графіку:?\s*([\d.]+ [\d:]+)/) || [])[1] || null
     return { dates, upd: upd && upd.trim(), graphUpd, tables }
-  })
+  }, FRESH_TABLE)
 
   if (!data.tables.length || data.tables.some(t => t.hours.length !== 24 || t.classes.length !== 24 || t.classes.some(c => stateOf(c) === 'unknown'))) throw new Error('Incomplete or unrecognized DTEK schedule')
   const todayT = data.tables[0] || { hours: [], classes: [] }
   const tomorrowT = data.tables[1] || { hours: [], classes: [] }
-  out = {
+  const result = {
     ok: true,
-    address: `${STREET} ${HOUSE}`,
+    address: `${address.street} ${address.building}`,
     checkedAt: new Date().toISOString(),
     updated: data.upd,
     graphUpdated: data.graphUpd,
@@ -271,15 +292,82 @@ try {
     today: { available: true, offWindows: windows(todayT.classes.map(stateOf), todayT.hours), classes: todayT.classes },
     tomorrow: { available: !!data.tables[1], offWindows: windows(tomorrowT.classes.map(stateOf), tomorrowT.hours), classes: tomorrowT.classes },
   }
-  out.today.upcoming = upcomingOnly(out.today.offWindows)
+  result.today.upcoming = upcomingOnly(result.today.offWindows)
   // Tomorrow is entirely in the future — never filter it by today's clock.
-  out.tomorrow.upcoming = out.tomorrow.offWindows
-  log('ok in', Date.now() - started, 'ms')
+  result.tomorrow.upcoming = result.tomorrow.offWindows
+  return result
+}
+
+const started = Date.now()
+const browser = await chromium.launch({ headless: true })
+const watchdog = setTimeout(() => browser.close().catch(() => {}), DEADLINE_MS * ADDRESSES.length)
+const results = ADDRESSES.map(a => ({ ok: false, address: `${a.street} ${a.building}`, error: 'not checked' }))
+try {
+  const ctx = await browser.newContext({
+    locale: 'uk-UA',
+    timezoneId: 'Europe/Kyiv',
+    userAgent:
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36',
+    viewport: { width: 1366, height: 1000 },
+  })
+  const page = await ctx.newPage()
+  page.setDefaultTimeout(8000)
+  page.on('dialog', dialog => dialog.dismiss().catch(() => {}))
+  page.on('popup', popup => popup.close().catch(() => {}))
+  await page.addLocatorHandler(page.locator(POPUP_CLOSE).first(), () =>
+    dismissPopups(page).catch(error => log('popup dismissal failed:', String(error).slice(0, 160))),
+  )
+  // DTEK's address lookups go to /ua/ajax. Log each one so a throttled lookup
+  // (connection closed by the WAF) can be told apart from one never sent.
+  const ajaxMethod = request => (/(?:^|&)method=(\w+)/.exec(request.postData() || '') || [])[1] || '?'
+  const ajaxSent = new Map()
+  page.on('request', request => {
+    if (!request.url().includes('/ua/ajax')) return
+    ajaxSent.set(request, Date.now())
+    log(`ajax ${ajaxMethod(request)}: sent`)
+  })
+  page.on('requestfinished', async request => {
+    if (!ajaxSent.has(request)) return
+    const response = await request.response().catch(() => null)
+    log(`ajax ${ajaxMethod(request)}: HTTP ${response?.status() ?? '?'} in ${Date.now() - ajaxSent.get(request)} ms`)
+  })
+  page.on('requestfailed', request => {
+    if (!ajaxSent.has(request)) return
+    log(`ajax ${ajaxMethod(request)}: failed after ${Date.now() - ajaxSent.get(request)} ms: ${request.failure()?.errorText}`)
+  })
+
+  await page.goto(URL, { waitUntil: 'domcontentloaded', timeout: 20000 })
+  await page.waitForTimeout(400)
+  await dismissPopups(page)
+  // No reload on failure: another page load only extends DTEK's WAF throttling.
+  // The worker tries again in its next cycle.
+  await page
+    .getByPlaceholder(STREET_PLACEHOLDER)
+    .first()
+    .waitFor({ state: 'visible', timeout: 15000 })
+    .catch(() => {
+      throw new Error('street field not found')
+    })
+
+  for (const [index, address] of ADDRESSES.entries()) {
+    const addressStarted = Date.now()
+    try {
+      results[index] = await checkAddress(page, address, {
+        deadline: index === 0 ? started + DEADLINE_MS : addressStarted + DEADLINE_MS,
+        reset: index > 0,
+      })
+      log(`${results[index].address}: ok in ${Date.now() - addressStarted} ms`)
+    } catch (e) {
+      results[index] = { ...results[index], error: String(e).slice(0, 200), ms: Date.now() - addressStarted }
+      log(`${results[index].address}: FAILED in ${Date.now() - addressStarted} ms:`, String(e).slice(0, 160))
+    }
+  }
 } catch (e) {
-  out = { ...out, ok: false, error: String(e).slice(0, 200), ms: Date.now() - started }
+  // The page itself did not become usable, so no address was checked.
+  for (const result of results) Object.assign(result, { error: String(e).slice(0, 200), ms: Date.now() - started })
   log('FAILED in', Date.now() - started, 'ms:', String(e).slice(0, 160))
 } finally {
   clearTimeout(watchdog)
   await browser.close().catch(() => {})
 }
-process.stdout.write(JSON.stringify(out))
+process.stdout.write(JSON.stringify(results))

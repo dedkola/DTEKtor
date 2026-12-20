@@ -33,10 +33,16 @@ test("revision tracks all addresses, screenshots and collector failures", async 
     const replaced = await readDashboardSnapshot();
     assert.notEqual(replaced.columns[1].screenshotVersion, screenshot.columns[1].screenshotVersion);
     assert.notEqual(replaced.revision, screenshot.revision);
-    await writeFile(path.join(directory, "status.json"), JSON.stringify({ completedAt: new Date().toISOString(), intervalMs: 300000, addresses: [{ slug: "second", ok: false }] }));
+    const writeStatus = (completedAt: string) => writeFile(path.join(directory, "status.json"),
+      JSON.stringify({ completedAt, intervalMs: 300000, addresses: [{ slug: "second", ok: false }] }));
+    await writeStatus(new Date().toISOString());
+    const oneFailure = await readDashboardSnapshot();
+    assert.equal(oneFailure.columns[1].state?.collectionProblem, false, "one failed check waits for the next turn");
+    assert.equal(oneFailure.revision, replaced.revision);
+    await writeStatus(new Date(Date.now() - 26 * 60000).toISOString());
     const failed = await readDashboardSnapshot();
     assert.notEqual(failed.revision, replaced.revision);
-    assert.equal(failed.columns[1].state?.collectionProblem, true);
+    assert.equal(failed.columns[1].state?.collectionProblem, true, "a stopped collector is reported");
     assert.deepEqual(failed.columns[1].state?.today.windows, ["08:00-10:00"]);
   } finally {
     db().close();

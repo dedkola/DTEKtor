@@ -40,6 +40,7 @@ services:
       ADDRESSES_FILE: /app/config/addresses.json
       COLLECT_INTERVAL_SECONDS: ${COLLECT_INTERVAL_SECONDS:-300}
       DEADLINE_MS: ${DEADLINE_MS:-45000}
+      MIN_PAGE_LOAD_GAP_SECONDS: ${MIN_PAGE_LOAD_GAP_SECONDS:-240}
     volumes:
       - ./config/addresses.json:/app/config/addresses.json:ro
       - screenshots:/app/shots
