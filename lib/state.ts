@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { SHOTS_DIR, shotSlug } from "./shots";
+import { SHOTS_DIR } from "./shots";
 import { readAddresses } from "../config/addresses.mjs";
 // Read logic shared by app/page.tsx (server component) and GET /api/state.
 // No HTTP self-calls: both import this module directly.
@@ -42,6 +42,14 @@ export type AddressState = {
 };
 
 export type DashboardState = AddressState;
+
+/**
+ * Data older than this is reported as a collection problem. The collector
+ * checks one address per cycle (DTEK throttles back-to-back page loads), so
+ * with two addresses each one refreshes about every 11 minutes and a single
+ * failed check stays below this. Keep in step with verify-production.mjs.
+ */
+const STALE_AFTER_MS = 25 * 60_000;
 export type StateResponse = { address: null } | DashboardState;
 
 /** Build the dashboard state for an already-resolved address. */
@@ -59,12 +67,13 @@ export async function readAddressState(address: AddressInfo): Promise<AddressSta
   const todayWindows = todaySchedule?.windows ?? [];
   const tomorrowWindows = tomorrowSchedule?.windows ?? [];
 
-  let collectorFailed = false;
+  // A single failed check is not a problem on its own: the next one for this
+  // address follows in about 11 minutes. Only a stopped collector or data
+  // older than STALE_AFTER_MS is.
+  let collectorStopped = false;
   try {
     const status = JSON.parse(await readFile(path.join(SHOTS_DIR, "status.json"), "utf8"));
-    const slug = shotSlug(address.street, address.building);
-    collectorFailed = status.addresses?.some((a: { slug: string; ok: boolean }) => a.slug === slug && !a.ok) ||
-      Date.now() - Date.parse(status.completedAt) > Math.max(15 * 60000, status.intervalMs * 3);
+    collectorStopped = Date.now() - Date.parse(status.completedAt) > Math.max(STALE_AFTER_MS, status.intervalMs * 3);
   } catch { /* Existing deployments may not yet publish worker status. */ }
 
   return {
@@ -83,7 +92,7 @@ export async function readAddressState(address: AddressInfo): Promise<AddressSta
     updated: latest?.dtekUpdated ?? null,
     graphUpdated: latest?.graphUpdated ?? null,
     checkedAt: latest?.checkedAt ?? null,
-    collectionProblem: collectorFailed || latest?.ok === false || !latest?.checkedAt || Date.now() - Date.parse(latest.checkedAt) > 15 * 60000,
+    collectionProblem: collectorStopped || latest?.ok === false || !latest?.checkedAt || Date.now() - Date.parse(latest.checkedAt) > STALE_AFTER_MS,
   };
 }
 

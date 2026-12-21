@@ -17,11 +17,15 @@ test('a reachable old build cannot pass release verification', () => {
 
 test('collection checks every address and rejects missing, stale and future data', () => {
   validateCollection(healthy(), now);
+  // One failed rotation leaves an address about 22 minutes old: still healthy.
+  const rotated = healthy();
+  rotated.collection.addresses[1].checkedAt = new Date(now - 24 * 60000).toISOString();
+  validateCollection(rotated, now);
   for (const change of [
     address => { address.collectionProblem = true; },
     address => { address.checkedAt = null; },
     address => { address.checkedAt = 'invalid'; },
-    address => { address.checkedAt = new Date(now - 16 * 60000).toISOString(); },
+    address => { address.checkedAt = new Date(now - 26 * 60000).toISOString(); },
     address => { address.checkedAt = new Date(now + 2 * 60000).toISOString(); },
     address => { address.slug = 'first'; },
   ]) {
