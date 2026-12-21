@@ -35,9 +35,13 @@ try {
 
   const statuses = await collectCycle({
     addresses, shotsDir, deadlineMs: 5000, url, secret,
-    check: async address => {
-      await page.screenshot({ path: path.join(shotsDir, `${address.slug}.png`) });
-      return { ...payload, today: { offWindows: [await page.locator('p').textContent()] } };
+    check: async checked => {
+      const results = [];
+      for (const address of checked) {
+        await page.screenshot({ path: path.join(shotsDir, `${address.slug}.png`) });
+        results.push({ ...payload, today: { offWindows: [await page.locator('p').textContent()] } });
+      }
+      return results;
     },
   });
   assert.ok(statuses.every(status => status.ok), 'real HTTP delivery must succeed for every address');

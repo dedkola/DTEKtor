@@ -116,7 +116,7 @@ jobs:
     needs: [release]
     if: needs.release.outputs.current == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
       deployments: write

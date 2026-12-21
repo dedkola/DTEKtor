@@ -20,7 +20,7 @@ jobs:
     name: Read-only public application checks
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       EXPECTED_SHA: ${{ inputs.expected_sha || github.sha }}
       DTEKTOR_URL: ${{ vars.DTEKTOR_PUBLIC_URL || 'https://detektor.tkweb.dev' }}
